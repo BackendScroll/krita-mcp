@@ -482,12 +482,54 @@ class KritaMCPExtension(Extension):
     def _app():
         return Krita.instance()
 
-    def _active_view(self):
-        window = self._app().activeWindow()
-        view = window.activeView() if window else None
+    def _view_for(self, document):
+        """Make `document`'s view the active one and return it.
+
+        Krita's application actions (merge_layer, flatten_layer), the view's
+        brush settings, and Document.setActiveNode() all act on the *active*
+        view, not on the document they are reached through; setActiveNode()
+        on a background document is a silent no-op. With another tab
+        active, a commit merged nothing in the run's document (AutoPainter run
+        20261013T155006Z) -- or merged a layer in the other one. So every
+        document-bound command that touches them activates its own view first
+        and fails, retryably, if Krita did not follow.
+        """
+        app = self._app()
+        window = app.activeWindow()
+        windows = [window] if window is not None else []
+        windows += [w for w in app.windows() if window is None or w != window]
+        view = next(
+            (v for w in windows for v in w.views() if v.document() == document),
+            None,
+        )
         if view is None:
-            raise ProtocolError("no_active_view", "Krita has no active canvas view")
+            if window is None:
+                raise ProtocolError("no_active_view", "Krita has no window to show the document in")
+            view = window.addView(document)
+            if view is None:
+                raise ProtocolError("no_active_view", "Krita could not open a view on the document")
+        if window is None or view.window() != window:
+            # activateWindow() can take focus from the user's other apps, so
+            # only when the document lives in a different Krita window.
+            view.window().activate()
+        view.setVisible()
+        self._require_active(document)
         return view
+
+    @staticmethod
+    def _require_active_node(document, node, code: str) -> None:
+        active = document.activeNode()
+        if active is None or active.uniqueId() != node.uniqueId():
+            raise ProtocolError(code, "Krita did not make the target layer active", retryable=True)
+
+    def _require_active(self, document) -> None:
+        active = self._app().activeDocument()
+        if active is None or active != document:
+            raise ProtocolError(
+                "view_not_active",
+                "another document's view is active; Krita did not switch to this one",
+                retryable=True,
+            )
 
     def _register_document(self, document) -> str:
         object_key = id(document)
@@ -1026,11 +1068,13 @@ class KritaMCPExtension(Extension):
                 "transaction_required", "plugin-owned candidate layers cannot be flattened"
             )
         name = node.name()
+        self._view_for(document)
         document.setActiveNode(node)
         self._settle(document)
         action = self._app().action("flatten_layer")
         if action is None:
             raise ProtocolError("flatten_failed", "flatten_layer action unavailable")
+        self._require_active_node(document, node, "flatten_failed")
         action.trigger()
         self._settle(document)
         replacement = document.activeNode()
@@ -1575,7 +1619,7 @@ class KritaMCPExtension(Extension):
                 raw_directory = Path(str(params.get("trace_directory") or ""))
                 sentinel = PATH_GUARD.resolve_write(raw_directory / ".trace-sentinel")
                 trace_directory = sentinel.parent
-            view = self._active_view()
+            view = self._view_for(document)
             previous = {
                 "preset": view.currentBrushPreset(),
                 "size": view.brushSize(),
@@ -1692,14 +1736,23 @@ class KritaMCPExtension(Extension):
             # through the application's real merge pipeline and succeeds
             # where the low-level Node API does not.
             self._settle(document)
+            self._view_for(document)
             document.setActiveNode(candidate)
             action = self._app().action("merge_layer")
             if action is None:
                 raise ProtocolError("transaction_commit_failed", "merge_layer action unavailable")
+            # Checked immediately before the trigger: a merge fired with the
+            # wrong node active edits whatever that node is, possibly in
+            # another document, and cannot be rolled back from here.
+            self._require_active_node(document, candidate, "transaction_commit_failed")
             action.trigger()
             self._settle(document)
             replacement = document.activeNode()
-            if replacement is None or replacement.name().startswith(TRANSACTION_PREFIX):
+            if (
+                replacement is None
+                or replacement.name().startswith(TRANSACTION_PREFIX)
+                or document.nodeByUniqueID(candidate.uniqueId()) is not None
+            ):
                 raise ProtocolError("transaction_commit_failed", "candidate mergeDown failed")
             replacement_id = replacement.uniqueId().toString()
         elif mode == "retain":
@@ -1761,12 +1814,14 @@ class KritaMCPExtension(Extension):
         was_modified = document.modified()
         preset_id = params.get("preset_id")
         size = float(params.get("size", 64.0))
+        # Before the probe layer exists, so a view that will not switch leaves
+        # nothing behind.
+        view = self._view_for(document)
         layer = document.createNode(f"{TRANSACTION_PREFIX}probe-{uuid.uuid4()}", "paintlayer")
         target = document.activeNode()
         parent = target.parentNode() if target is not None else document.rootNode()
         if not parent.addChildNode(layer, target):
             raise ProtocolError("probe_failed", "could not attach probe layer")
-        view = self._active_view()
         previous = {
             "preset": view.currentBrushPreset(),
             "size": view.brushSize(),

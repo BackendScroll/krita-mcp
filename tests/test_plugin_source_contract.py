@@ -67,6 +67,44 @@ class PluginSourceContractTests(unittest.TestCase):
         self.assertIn("MAX_CAPTURE_PIXELS", self.source)
         self.assertIn("capture_too_large", self.source)
 
+    def _first_call_line(self, node, attribute):
+        lines = [
+            child.lineno
+            for child in ast.walk(node)
+            if isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr == attribute
+        ]
+        return min(lines) if lines else None
+
+    def test_view_bound_commands_activate_their_own_document_first(self):
+        # Krita's actions, Document.setActiveNode() and the view's brush
+        # settings act on the active view. A commit with another tab active
+        # merged nothing in the run's document (run 20261013T155006Z).
+        for name, acts_through in (
+            ("_commit_transaction", "trigger"),
+            ("_flatten_layer", "trigger"),
+            ("_paint_strokes", "currentBrushPreset"),
+            ("_render_brush_probe", "currentBrushPreset"),
+        ):
+            with self.subTest(name):
+                function = self._function(name)
+                activated = self._first_call_line(function, "_view_for")
+                self.assertIsNotNone(activated, f"{name} must call _view_for")
+                for later in (acts_through, "setActiveNode", "createNode"):
+                    line = self._first_call_line(function, later)
+                    if line is not None:
+                        self.assertLess(activated, line, f"{name}: _view_for before {later}")
+        for name in ("_commit_transaction", "_flatten_layer"):
+            with self.subTest(name):
+                function = self._function(name)
+                self.assertLess(
+                    self._first_call_line(function, "_require_active_node"),
+                    self._first_call_line(function, "trigger"),
+                    f"{name} must verify the active layer right before the action",
+                )
+        self.assertNotIn("self._active_view(", self.source)
+
     def test_transactions_do_not_snapshot_pixels(self):
         self.assertNotIn("snapshot_paint", self.source)
         self.assertIn("TRANSACTION_PREFIX", self.source)

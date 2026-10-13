@@ -161,6 +161,17 @@ new ID. Nodes use native Krita UUIDs. `document_revision` increases
 monotonically on every accepted write; a stale `expected_revision` fails
 `409 revision_conflict`.
 
+Krita's application actions, `Document.setActiveNode()` and the view's brush
+settings all act on the **active view**, whatever document the call names.
+`setActiveNode()` on a document in a background tab is a silent no-op. So
+`paint_strokes`, `render_brush_probe`, `commit_paint_transaction` (merge) and
+`flatten_layer` first switch to the addressed document's view, opening one
+if it has none. If Krita does not switch, they fail with retryable
+`view_not_active` before changing anything. Commit and flatten also check,
+right before triggering the action, that the intended layer is active.
+Otherwise they fail retryably and leave the candidate in place, so it can
+be rolled back. Other open tabs no longer redirect a run's merges.
+
 `create_document` is fixed to RGBA/U16, 300 PPI,
 `sRGB-elle-V2-srgbtrc.icc`, canvas dimensions in `[1, 16384]`. It fills a
 "00 Ground" substrate layer to `background_rgba` (default opaque
