@@ -285,3 +285,8 @@ class ResultTimeoutTests(unittest.TestCase):
     def test_client_budget_is_used_and_capped(self):
         self.assertEqual(protocol.result_timeout("15"), 15.0)
         self.assertEqual(protocol.result_timeout("1e9"), protocol.MAX_RESULT_TIMEOUT_SECONDS)
+
+
+def test_read_pixels_is_a_read_action():
+    assert "read_pixels" in protocol.READ_ACTIONS
+    assert "read_pixels" not in protocol.WRITE_ACTIONS

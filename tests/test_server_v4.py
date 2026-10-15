@@ -44,6 +44,7 @@ EXPECTED_TOOLS = {
     "krita_commit_paint_transaction",
     "krita_rollback_paint_transaction",
     "krita_capture_region",
+    "krita_read_pixels",
 }
 
 
@@ -67,6 +68,7 @@ class SchemaTests(unittest.IsolatedAsyncioTestCase):
             by_name["krita_rollback_paint_transaction"].annotations.destructive_hint
         )
         self.assertFalse(by_name["krita_capture_region"].annotations.read_only_hint)
+        self.assertTrue(by_name["krita_read_pixels"].annotations.read_only_hint)
 
     def test_geometry_is_a_discriminated_union(self):
         line = server.Stroke.model_validate(

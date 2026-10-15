@@ -625,5 +625,20 @@ async def krita_capture_region(
     return _result(reply, "Captured color-managed composite region.")
 
 
+@mcp.tool(output_schema=OUTPUT_SCHEMA, annotations=READ_ONLY)
+async def krita_read_pixels(
+    document_id: str,
+    bbox: tuple[int, int, int, int] | None = None,
+    max_side: Annotated[int | None, Field(ge=1, le=4096)] = None,
+) -> ToolResult:
+    """Read the color-managed composite as base64 8-bit sRGB RGBA (no file)."""
+    reply = await BRIDGE.command(
+        "read_pixels",
+        {"bbox": list(bbox) if bbox else None, "max_side": max_side},
+        document_id=document_id,
+    )
+    return _result(reply, "Read composite pixels.")
+
+
 if __name__ == "__main__":
     mcp.run()

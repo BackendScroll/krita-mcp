@@ -266,6 +266,19 @@ class PluginSourceContractTests(unittest.TestCase):
         self.assertIn("document.projection", self.source)
         self.assertIn("Format_RGBA8888", self.source)
 
+    def test_read_pixels_settles_reads_the_projection_and_writes_no_file(self):
+        handler = self._function("_read_pixels")
+        calls = self._called_attributes(handler)
+        self.assertIn("_settle", calls)
+        self.assertIn("_srgb8_projection", calls)
+        self.assertIn("_scaled", calls)
+        self.assertNotIn("save", calls)
+        self.assertNotIn("resolve_write", calls)
+        self.assertIn('"read_pixels": self._read_pixels', self.source)
+
+    def test_capture_and_read_pixels_share_one_scaler(self):
+        self.assertIn("_scaled", self._called_attributes(self._function("_save_projection")))
+
 
 if __name__ == "__main__":
     unittest.main()

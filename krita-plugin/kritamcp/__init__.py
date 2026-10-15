@@ -9,6 +9,7 @@ action aliases or pixel-raster stroke fallbacks are registered.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -475,6 +476,7 @@ class KritaMCPExtension(Extension):
             "commit_paint_transaction": self._commit_transaction,
             "rollback_paint_transaction": self._rollback_transaction,
             "capture_region": self._capture_region,
+            "read_pixels": self._read_pixels,
         }
         return handlers[action](params, envelope)
 
@@ -1498,6 +1500,21 @@ class KritaMCPExtension(Extension):
             image = image.convertedToColorSpace(srgb)
         return image.convertToFormat(QImage.Format.Format_RGBA8888)
 
+    @staticmethod
+    def _scaled(image: QImage, max_side) -> QImage:
+        if max_side is None:
+            return image
+        if not isinstance(max_side, int) or isinstance(max_side, bool) or not 1 <= max_side <= 4096:
+            raise ProtocolError("invalid_capture", "max_side must be in [1, 4096]")
+        if max(image.width(), image.height()) <= max_side:
+            return image
+        return image.scaled(
+            max_side,
+            max_side,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+
     def _save_projection(
         self,
         document,
@@ -1516,17 +1533,7 @@ class KritaMCPExtension(Extension):
                 "capture_too_large",
                 f"capture exceeds the {MAX_CAPTURE_PIXELS}-pixel limit",
             )
-        image = self._srgb8_projection(document, bbox)
-        if max_side is not None:
-            if not isinstance(max_side, int) or not 1 <= max_side <= 4096:
-                raise ProtocolError("invalid_capture", "max_side must be in [1, 4096]")
-            if max(image.width(), image.height()) > max_side:
-                image = image.scaled(
-                    max_side,
-                    max_side,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
+        image = self._scaled(self._srgb8_projection(document, bbox), max_side)
         if not image.save(str(path), "PNG"):
             raise ProtocolError("capture_failed", "Krita could not save the projection PNG")
         return {"path": str(path), "width": image.width(), "height": image.height()}
@@ -1802,6 +1809,36 @@ class KritaMCPExtension(Extension):
             params.get("max_side"),
         )
         return {"document_id": document_id, **capture}
+
+    def _read_pixels(self, params: dict, envelope: dict) -> dict:
+        """The composited canvas as raw 8-bit sRGB RGBA, base64, no file.
+
+        v5 reads the canvas after every batch; capture_region's PNG round
+        trip through the trace root cost a file write, an encode and a decode
+        per read. Same settle and colour path as capture_region, so the two
+        agree pixel for pixel.
+        """
+        document_id, document = self._document(envelope)
+        bbox = validate_bbox(params.get("bbox"))
+        pixels = bbox[2] * bbox[3] if bbox is not None else document.width() * document.height()
+        if pixels > MAX_CAPTURE_PIXELS:
+            raise ProtocolError("capture_too_large", f"read exceeds the {MAX_CAPTURE_PIXELS}-pixel limit")
+        self._settle(document)
+        image = self._scaled(self._srgb8_projection(document, bbox), params.get("max_side"))
+        pointer = image.constBits()
+        pointer.setsize(image.sizeInBytes())
+        raw = bytes(pointer)
+        width, height = image.width(), image.height()
+        stride = image.bytesPerLine()
+        if stride != width * 4:
+            raw = b"".join(raw[row * stride : row * stride + width * 4] for row in range(height))
+        return {
+            "document_id": document_id,
+            "width": width,
+            "height": height,
+            "format": "rgba8",
+            "data": base64.b64encode(raw).decode("ascii"),
+        }
 
     def _render_brush_probe(self, params: dict, envelope: dict) -> dict:
         document_id, document = self._document(envelope)
