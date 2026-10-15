@@ -276,6 +276,11 @@ class PluginSourceContractTests(unittest.TestCase):
         self.assertNotIn("resolve_write", calls)
         self.assertIn('"read_pixels": self._read_pixels', self.source)
 
+    def test_read_pixels_converts_to_rgba8888_after_scaling(self):
+        # The bytes go out labelled "rgba8"; QImage.scaled may change the
+        # format on another Qt build, so the handler converts after scaling.
+        self.assertIn("convertToFormat", self._called_attributes(self._function("_read_pixels")))
+
     def test_capture_and_read_pixels_share_one_scaler(self):
         self.assertIn("_scaled", self._called_attributes(self._function("_save_projection")))
 

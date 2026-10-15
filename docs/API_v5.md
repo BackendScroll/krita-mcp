@@ -95,7 +95,7 @@ Read actions (`READ_ACTIONS`):
 
 - `get_capabilities`, `get_state`, `get_node_state`
 - `list_layers`, `list_brushes`
-- `capture_region`
+- `capture_region`, `read_pixels`
 
 Write actions (`WRITE_ACTIONS` — require `expected_revision`):
 
@@ -226,6 +226,16 @@ bridge's accept loop starves). Once per capture is a deliberate, much
 smaller exposure than once per stroke, not a guarantee it cannot happen —
 a client capturing very frequently reintroduces the same risk at a smaller
 scale.
+
+`read_pixels` — `{bbox? [x, y, w, h], max_side?}` →
+`{document_id, width, height, format: "rgba8", data}`. The same composite as
+`capture_region`, without the file: it settles the document first, reads the
+projection through the same 8-bit sRGB path and scaler, and returns `data` as
+base64 of `width * height * 4` bytes, rows top to bottom, each row exactly
+`width * 4` bytes (no stride padding), channels R, G, B, A. `bbox` and
+`max_side` validate as for `capture_region`, and the requested area is held
+to the same `max_capture_pixels` limit. Pass a `bbox` or a `max_side`: a full
+UHD read is about 44 MB of base64.
 
 ## Layers
 

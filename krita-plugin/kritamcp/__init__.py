@@ -1813,7 +1813,7 @@ class KritaMCPExtension(Extension):
     def _read_pixels(self, params: dict, envelope: dict) -> dict:
         """The composited canvas as raw 8-bit sRGB RGBA, base64, no file.
 
-        v5 reads the canvas after every batch; capture_region's PNG round
+        AutoPainter v5 reads the canvas after every batch; capture_region's PNG round
         trip through the trace root cost a file write, an encode and a decode
         per read. Same settle and colour path as capture_region, so the two
         agree pixel for pixel.
@@ -1825,6 +1825,8 @@ class KritaMCPExtension(Extension):
             raise ProtocolError("capture_too_large", f"read exceeds the {MAX_CAPTURE_PIXELS}-pixel limit")
         self._settle(document)
         image = self._scaled(self._srgb8_projection(document, bbox), params.get("max_side"))
+        # The bytes go out labelled "rgba8", and scaling may change the format.
+        image = image.convertToFormat(QImage.Format.Format_RGBA8888)
         pointer = image.constBits()
         pointer.setsize(image.sizeInBytes())
         raw = bytes(pointer)

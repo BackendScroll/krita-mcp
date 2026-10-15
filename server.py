@@ -631,7 +631,10 @@ async def krita_read_pixels(
     bbox: tuple[int, int, int, int] | None = None,
     max_side: Annotated[int | None, Field(ge=1, le=4096)] = None,
 ) -> ToolResult:
-    """Read the color-managed composite as base64 8-bit sRGB RGBA (no file)."""
+    """Read the color-managed composite as base64 8-bit sRGB RGBA (no file).
+
+    Pass bbox or max_side: a full UHD canvas is about 44 MB of base64.
+    """
     reply = await BRIDGE.command(
         "read_pixels",
         {"bbox": list(bbox) if bbox else None, "max_side": max_side},
