@@ -185,6 +185,16 @@ class CommandLog:
         self.max_bytes = max_bytes
         self._lock = threading.Lock()
 
+    def command(self, envelope: Any, response: Any, elapsed_ms: float, client: str | None) -> None:
+        """Log one command. Building the record is guarded too: a malformed
+        envelope must not turn a logged command into a failed one."""
+        try:
+            record = command_record(envelope, response, elapsed_ms, client)
+        except Exception:
+            record = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S"), "client": client or "unknown",
+                      "action": "unloggable", "ms": round(float(elapsed_ms), 1)}
+        self.write(record)
+
     def write(self, record: dict[str, Any]) -> None:
         try:
             line = json.dumps(record, separators=(",", ":"), default=str) + "\n"

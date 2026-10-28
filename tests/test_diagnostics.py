@@ -81,3 +81,10 @@ def test_command_log_appends_json_lines_rotates_and_never_raises(tmp_path):
     assert path.with_suffix(".jsonl.1").is_file()
     assert path.stat().st_size <= 200
     protocol.CommandLog(tmp_path / "missing" / "dir" / "\0bad", max_bytes=10).write({"a": 1})
+
+
+def test_logging_a_command_never_raises_even_for_a_malformed_envelope(tmp_path):
+    log = protocol.CommandLog(tmp_path / "c.jsonl")
+    log.command({"params": "not a dict", "action": "paint_strokes"}, {"ok": True, "result": "junk"}, 1.0, None)
+    log.command(None, None, 1.0, None)
+    assert (tmp_path / "c.jsonl").read_text().count("\n") >= 1

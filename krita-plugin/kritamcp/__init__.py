@@ -41,7 +41,6 @@ from .protocol_v5 import (
     ProtocolState,
     CommandLog,
     brush_fingerprint,
-    command_record,
     content_hash,
     count_changed_pixels,
     count_marked_pixels,
@@ -274,13 +273,11 @@ class V4RequestHandler(BaseHTTPRequestHandler):
         response = error_response(request_id, error)
         # Refused before reaching the main thread (auth, path, size, queue,
         # timeout); execute_envelope logs everything that got further.
-        COMMAND_LOG.write(
-            command_record(
-                {"request_id": request_id, "action": "http:%s" % self.path},
-                response,
-                0.0,
-                _client_name(self.headers),
-            )
+        COMMAND_LOG.command(
+            {"request_id": request_id, "action": "http:%s" % self.path},
+            response,
+            0.0,
+            _client_name(self.headers),
         )
         self._send(response, error.http_status)
 
@@ -469,13 +466,11 @@ class KritaMCPExtension(Extension):
     def execute_envelope(self, envelope: dict) -> dict:
         started = time.perf_counter()
         response = self._execute_envelope(envelope)
-        COMMAND_LOG.write(
-            command_record(
-                envelope,
-                response,
-                (time.perf_counter() - started) * 1000,
-                envelope.get("_client"),
-            )
+        COMMAND_LOG.command(
+            envelope,
+            response,
+            (time.perf_counter() - started) * 1000,
+            envelope.get("_client") if isinstance(envelope, dict) else None,
         )
         return response
 
