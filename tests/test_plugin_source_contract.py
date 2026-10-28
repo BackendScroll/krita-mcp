@@ -560,3 +560,11 @@ class SeededTransactionContractTests(unittest.TestCase):
 
     def test_paint_results_name_the_brush_for_the_command_log(self):
         self.assertIn('"brush_name"', self._body("_paint_one"))
+
+    def test_the_target_is_removed_before_the_candidate_takes_its_name(self):
+        body = self._body("_commit_transaction")
+        self.assertLess(body.index("target.remove()"), body.index("candidate.setName(target_name)"))
+
+    def test_a_target_can_have_only_one_open_seeded_transaction(self):
+        body = self._body("_begin_transaction")
+        self.assertIn("transaction_active", body)

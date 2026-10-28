@@ -1602,6 +1602,16 @@ class KritaMCPExtension(Extension):
         seed = params.get("seed", "empty")
         if seed not in ("empty", "target"):
             raise ProtocolError("invalid_request", 'seed must be "empty" or "target"')
+        target_id = target.uniqueId().toString()
+        if seed == "target" and any(
+            open_one.get("target_layer_id") == target_id
+            for open_one in PROTOCOL_STATE.transactions.values()
+        ):
+            # A seeded commit replaces the target, which would leave any
+            # other transaction on it pointing at a removed node.
+            raise ProtocolError(
+                "transaction_active", "the target already has an open transaction", http_status=409
+            )
         transaction_id = str(uuid.uuid4())
         if seed == "target":
             # Krita's smudge engines sample only the layer they paint on; an
@@ -1823,12 +1833,16 @@ class KritaMCPExtension(Extension):
             target = document.nodeByUniqueID(QUuid(transaction["target_layer_id"]))
             if target is None:
                 raise ProtocolError("transaction_commit_failed", "the seeded target layer is gone")
-            candidate.setName(target.name())
-            candidate.setVisible(bool(transaction.get("target_visible", True)))
+            target_name = target.name()
+            # Remove first, rename after: a failed removal leaves the
+            # candidate still prefixed and the target merely hidden, which is
+            # exactly the state rollback undoes.
             target.remove()
             self._settle(document)
             if document.nodeByUniqueID(QUuid(transaction["target_layer_id"])) is not None:
                 raise ProtocolError("transaction_commit_failed", "could not remove the seeded target")
+            candidate.setName(target_name)
+            candidate.setVisible(bool(transaction.get("target_visible", True)))
             document.setActiveNode(candidate)
             replacement_id = candidate.uniqueId().toString()
         elif mode == "merge":

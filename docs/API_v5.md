@@ -414,6 +414,10 @@ and `replacement_node_id` is the candidate. Rollback removes the candidate and
 restores the target's visibility. On a seeded candidate `painted_pixels`
 counts pixels whose bytes changed, not alpha gained, because a stroke over
 paint changes colour rather than alpha.
+A target can have only one open seeded transaction (`transaction_active`).
+Limits: the replacement goes through the Node API, not Krita's merge
+action, so it is not a single undo step, and clone layers that use the
+target lose their source.
 
 `commit_paint_transaction` — `{transaction_id, mode: merge|retain, name?}` →
 `{document_id, transaction_id, replacement_node_id, mode}`. `merge` drives
