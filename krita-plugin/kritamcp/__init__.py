@@ -39,11 +39,15 @@ from .protocol_v5 import (
     PathGuard,
     ProtocolError,
     ProtocolState,
+    CommandLog,
     brush_fingerprint,
+    command_record,
     content_hash,
+    count_changed_pixels,
     count_marked_pixels,
     ensure_token,
     error_response,
+    fault_origin,
     parse_json_body,
     result_timeout,
     trace_diff_rgba,
@@ -101,6 +105,22 @@ def log_unhandled_error(request_id, action) -> None:
         pass
 
 
+# One JSON line per command: client, action, duration, outcome and, for a
+# failure, which side it came from (fault_origin). Read this first when a run
+# fails: it tells an AutoPainter bug from a bridge bug from Krita refusing.
+COMMAND_LOG = CommandLog(
+    Path(
+        os.environ.get("KRITA_MCP_COMMAND_LOG", str(TRACE_ROOT / "kritamcp-commands.jsonl"))
+    ).expanduser()
+)
+CLIENT_HEADER = "X-Krita-MCP-Client"
+
+
+def _client_name(headers) -> str | None:
+    value = headers.get(CLIENT_HEADER) if headers is not None else None
+    return str(value)[:80] if value else None
+
+
 def log_event(message: str) -> None:
     """Append a diagnostic line to the same log as unhandled errors."""
     try:
@@ -131,6 +151,10 @@ def _capabilities() -> dict:
         "cubic_pressure": False,
         "unsupported_sensors": ["rotation", "speed", "tilt"],
         "transactions": "ephemeral_candidate_layer",
+        # "target": the candidate starts as a copy of the target (hidden
+        # meanwhile) and replaces it on commit, so smudge brushes can move
+        # the target's paint. "empty" (default) is the original behaviour.
+        "transaction_seeds": ["empty", "target"],
         "captures": "png_path",
         "state_capture": {
             "unified_state": "get_state",
@@ -247,7 +271,18 @@ class V4RequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _fail(self, error: ProtocolError, request_id: str | None = None) -> None:
-        self._send(error_response(request_id, error), error.http_status)
+        response = error_response(request_id, error)
+        # Refused before reaching the main thread (auth, path, size, queue,
+        # timeout); execute_envelope logs everything that got further.
+        COMMAND_LOG.write(
+            command_record(
+                {"request_id": request_id, "action": "http:%s" % self.path},
+                response,
+                0.0,
+                _client_name(self.headers),
+            )
+        )
+        self._send(response, error.http_status)
 
     def _authenticate(self) -> None:
         PROTOCOL_STATE.authenticate(self.headers.get("Authorization"))
@@ -301,6 +336,7 @@ class V4RequestHandler(BaseHTTPRequestHandler):
                 )
             envelope = parse_json_body(self.rfile.read(content_length), content_length)
             request_id = envelope["request_id"]
+            envelope["_client"] = _client_name(self.headers)
             queue_id = COMMAND_QUEUE.push(envelope)
             self._send(
                 COMMAND_QUEUE.get_result(
@@ -431,6 +467,19 @@ class KritaMCPExtension(Extension):
             self._draining = False
 
     def execute_envelope(self, envelope: dict) -> dict:
+        started = time.perf_counter()
+        response = self._execute_envelope(envelope)
+        COMMAND_LOG.write(
+            command_record(
+                envelope,
+                response,
+                (time.perf_counter() - started) * 1000,
+                envelope.get("_client"),
+            )
+        )
+        return response
+
+    def _execute_envelope(self, envelope: dict) -> dict:
         request_id = envelope.get("request_id")
         try:
             return PROTOCOL_STATE.dispatch(
@@ -1377,7 +1426,9 @@ class KritaMCPExtension(Extension):
                 http_status=503,
             )
 
-    def _paint_one(self, document, layer, view, stroke: dict, trace_path=None) -> dict:
+    def _paint_one(
+        self, document, layer, view, stroke: dict, trace_path=None, seeded: bool = False
+    ) -> dict:
         resource = self._apply_stroke_settings(view, stroke)
         geometry = stroke["geometry"]
         bbox = self._bbox_for_geometry(document, geometry, stroke["size"])
@@ -1391,7 +1442,9 @@ class KritaMCPExtension(Extension):
         # indistinguishable from one that painted correctly.
         # When tracing, the raw buffer is kept so the trace is the byte diff
         # of this same read -- no second capture, no projection involved.
-        if trace_path is not None:
+        # A seeded candidate is already painted, so a stroke there changes
+        # colour more often than alpha: those count changed bytes instead.
+        if trace_path is not None or seeded:
             raw_before, total = self._read_node_pixels(layer, bbox)
             before_marked = (
                 count_marked_pixels(raw_before, total, channel_depth)
@@ -1445,7 +1498,10 @@ class KritaMCPExtension(Extension):
             if raw_after is not None
             else -1
         )
-        if before_marked >= 0 and after_marked >= 0:
+        if seeded:
+            painted_pixels = count_changed_pixels(raw_before, raw_after, total_pixels, channel_depth)
+            coverage = round(painted_pixels / total_pixels, 6) if painted_pixels >= 0 and total_pixels else -1.0
+        elif before_marked >= 0 and after_marked >= 0:
             painted_pixels = max(0, after_marked - before_marked)
             coverage = round(painted_pixels / total_pixels, 6) if total_pixels else 0.0
         else:
@@ -1458,6 +1514,7 @@ class KritaMCPExtension(Extension):
             ),
             "bbox": bbox,
             "render_ms": elapsed_ms,
+            "brush_name": resource.name(),
             # -1 means "could not measure", not "painted nothing".
             "painted_pixels": painted_pixels,
             "coverage": coverage,
@@ -1547,11 +1604,27 @@ class KritaMCPExtension(Extension):
         target = self._node(document, params.get("target_layer_id"))
         if target.type() != "paintlayer":
             raise ProtocolError("invalid_transaction_target", "target layer must be a paint layer")
+        seed = params.get("seed", "empty")
+        if seed not in ("empty", "target"):
+            raise ProtocolError("invalid_request", 'seed must be "empty" or "target"')
         transaction_id = str(uuid.uuid4())
-        candidate = document.createNode(f"{TRANSACTION_PREFIX}{transaction_id}", "paintlayer")
+        if seed == "target":
+            # Krita's smudge engines sample only the layer they paint on; an
+            # empty candidate gives every blender nothing to move.
+            candidate = target.duplicate()
+            if candidate is None:
+                raise ProtocolError("transaction_begin_failed", "could not duplicate the target layer")
+            candidate.setName(f"{TRANSACTION_PREFIX}{transaction_id}")
+        else:
+            candidate = document.createNode(f"{TRANSACTION_PREFIX}{transaction_id}", "paintlayer")
         parent = target.parentNode()
         if parent is None or not parent.addChildNode(candidate, target):
             raise ProtocolError("transaction_begin_failed", "could not attach candidate layer")
+        target_visible = target.visible()
+        if seed == "target":
+            # Hidden while the copy stands in for it, or captures would show
+            # its translucent paint twice.
+            target.setVisible(False)
         document.setActiveNode(candidate)
         PROTOCOL_STATE.register_transaction(
             transaction_id,
@@ -1563,6 +1636,8 @@ class KritaMCPExtension(Extension):
         transaction["target_layer_id"] = target.uniqueId().toString()
         transaction["label"] = str(params.get("label") or "candidate")
         transaction["was_modified"] = was_modified
+        transaction["seed"] = seed
+        transaction["target_visible"] = target_visible
         self._settle(document)
         return {
             "document_id": document_id,
@@ -1587,6 +1662,10 @@ class KritaMCPExtension(Extension):
             return
         candidate = document.nodeByUniqueID(QUuid(transaction["layer_id"]))
         PROTOCOL_STATE.finish_transaction(transaction_id)
+        if transaction.get("seed") == "target":
+            target = document.nodeByUniqueID(QUuid(transaction.get("target_layer_id") or ""))
+            if target is not None:
+                target.setVisible(bool(transaction.get("target_visible", True)))
         if candidate is None:
             return
         # Deferred removal via a zero-delay timer: candidate.remove() blocks on
@@ -1611,9 +1690,10 @@ class KritaMCPExtension(Extension):
         QTimer.singleShot(0, _remove_later)
 
     def _paint_strokes(self, params: dict, envelope: dict) -> dict:
-        document_id, document, transaction_id, _transaction, candidate = self._transaction(
+        document_id, document, transaction_id, transaction, candidate = self._transaction(
             params, envelope
         )
+        seeded = transaction.get("seed") == "target"
         view = None
         previous = None
         results = []
@@ -1639,7 +1719,7 @@ class KritaMCPExtension(Extension):
             }
             for stroke in strokes:
                 if trace_directory is None or stroke.get("erase"):
-                    result = self._paint_one(document, candidate, view, stroke)
+                    result = self._paint_one(document, candidate, view, stroke, seeded=seeded)
                 else:
                     # Traced, non-erase: the trace is the byte diff of the
                     # candidate layer's pixelData bbox before/after the
@@ -1654,7 +1734,7 @@ class KritaMCPExtension(Extension):
                     # SSIM gate verifies equivalence against preview.png.
                     trace_path = trace_directory / f"{stroke['stroke_id']}.png"
                     result = self._paint_one(
-                        document, candidate, view, stroke, trace_path=trace_path
+                        document, candidate, view, stroke, trace_path=trace_path, seeded=seeded
                     )
                     if "trace_path" in result:
                         trace_paths.append(Path(result["trace_path"]))
@@ -1735,7 +1815,28 @@ class KritaMCPExtension(Extension):
             params, envelope
         )
         mode = params.get("mode", "merge")
-        if mode == "merge":
+        if transaction.get("seed") == "target":
+            # The candidate already holds the target's paint, so merging it
+            # down would double every translucent pixel: it replaces the
+            # target instead, under the target's name and visibility.
+            if mode != "merge":
+                raise ProtocolError(
+                    "invalid_commit_mode", "a target-seeded candidate commits by merge only"
+                )
+            self._settle(document)
+            self._view_for(document)
+            target = document.nodeByUniqueID(QUuid(transaction["target_layer_id"]))
+            if target is None:
+                raise ProtocolError("transaction_commit_failed", "the seeded target layer is gone")
+            candidate.setName(target.name())
+            candidate.setVisible(bool(transaction.get("target_visible", True)))
+            target.remove()
+            self._settle(document)
+            if document.nodeByUniqueID(QUuid(transaction["target_layer_id"])) is not None:
+                raise ProtocolError("transaction_commit_failed", "could not remove the seeded target")
+            document.setActiveNode(candidate)
+            replacement_id = candidate.uniqueId().toString()
+        elif mode == "merge":
             # Node.mergeDown() reliably returns None for a candidate nested
             # inside a semantic group in this Krita build, even though the
             # layer stack is structurally normal. Triggering Krita's own

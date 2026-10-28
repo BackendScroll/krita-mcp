@@ -80,10 +80,29 @@ Error reply:
     "code": "invalid_brush_settings",
     "message": "...",
     "details": {},
-    "retryable": false
+    "retryable": false,
+    "origin": "client"
   }
 }
 ```
+
+`origin` says which side failed: `client` (the request is wrong: fix the
+caller), `krita` (a Krita API call refused, or the image stayed busy), or
+`bridge` (the plugin's own fault; the traceback is in
+`$KRITA_MCP_ERROR_LOG`). `FAULT_ORIGINS` in `protocol_v5.py` lists every code.
+
+## Diagnostics
+
+Every command, refused or executed, is one JSON line in
+`$KRITA_MCP_COMMAND_LOG` (default `<trace-root>/kritamcp-commands.jsonl`,
+rotated once to `.1` at 5 MB): `ts`, `client`, `request_id`, `session_id`,
+`action`, `ms`, `ok`, and on failure `code`, `origin`, `message`,
+`retryable`. `paint_strokes` adds `strokes` and `unmarked`, the strokes that
+painted no pixel together with their brush names. Clients name themselves with
+the `X-Krita-MCP-Client` header (`krita-mcp-server`, `autopainter:…`). An
+absent header logs as `unknown`. Refusals before the main thread (auth,
+path, size, queue, timeout) log with `action: "http:<path>"`. The
+`request_id` also links an entry to its traceback in `$KRITA_MCP_ERROR_LOG`.
 
 `retryable: true` means the same request is safe to resend as-is (e.g.
 `writer_busy`, `bridge_stall`-adjacent timeouts); `false` means the request
@@ -381,10 +400,20 @@ before the probe ran — but see the known issue below.
 
 ## Transactions and recovery
 
-`begin_paint_transaction` — `{target_layer_id, label?}` → `{document_id,
-transaction_id, candidate_layer_id}`. Creates a plugin-owned candidate paint
-layer (name-prefixed `__krita_mcp_v4_candidate__`) as a sibling above the
-target layer; `target_layer_id` must name a `paintlayer`.
+`begin_paint_transaction` — `{target_layer_id, label?, seed?}` →
+`{document_id, transaction_id, candidate_layer_id}`. Creates a plugin-owned
+candidate paint layer (name-prefixed `__krita_mcp_v4_candidate__`) as a
+sibling above the target layer; `target_layer_id` must name a `paintlayer`.
+
+`seed` is `empty` (default) or `target`. Krita's smudge engines (every
+`k) Blender`, wet pickup) sample only the layer they paint on, so on an empty
+candidate they move nothing. `target` duplicates the target into the
+candidate and hides the target. Commit (`merge` only) then **replaces** the
+target: the candidate takes its name and visibility, the target is removed,
+and `replacement_node_id` is the candidate. Rollback removes the candidate and
+restores the target's visibility. On a seeded candidate `painted_pixels`
+counts pixels whose bytes changed, not alpha gained, because a stroke over
+paint changes colour rather than alpha.
 
 `commit_paint_transaction` — `{transaction_id, mode: merge|retain, name?}` →
 `{document_id, transaction_id, replacement_node_id, mode}`. `merge` drives

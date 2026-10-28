@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import importlib.util
 import json
 import os
@@ -189,3 +190,16 @@ class BridgeClientTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_bridge_errors_keep_their_code_and_name_the_side_that_failed():
+    value = {"ok": False, "error": {"code": "capture_failed", "message": "x", "details": {},
+                                    "retryable": False, "origin": "krita"}}
+    with pytest.raises(server.ToolError, match=r"capture_failed \[krita\]: x"):
+        server.BridgeClient._raise_bridge_error(value, 400)
+
+
+def test_the_mcp_server_identifies_itself_to_the_bridge(monkeypatch):
+    bridge = server.BridgeClient.__new__(server.BridgeClient)
+    monkeypatch.setattr(bridge, "_token", lambda: "t" * 64, raising=False)
+    assert bridge._headers("r1")["X-Krita-MCP-Client"] == "krita-mcp-server"

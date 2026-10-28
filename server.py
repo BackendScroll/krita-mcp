@@ -46,6 +46,8 @@ class BridgeError(StrictModel):
     message: str
     details: dict = Field(default_factory=dict)
     retryable: bool = False
+    # client | bridge | krita: which side failed (plugin fault_origin).
+    origin: str | None = None
 
 
 Coordinate = tuple[float, float]
@@ -149,6 +151,7 @@ class BridgeClient:
         return {
             "Authorization": f"Bearer {self._token()}",
             "X-Request-ID": request_id,
+            "X-Krita-MCP-Client": "krita-mcp-server",
             "Content-Type": "application/json",
         }
 
@@ -161,7 +164,8 @@ class BridgeClient:
                 pass
             else:
                 retry = " (retryable)" if error.retryable else ""
-                raise ToolError(f"{error.code}: {error.message}{retry}")
+                origin = f" [{error.origin}]" if error.origin else ""
+                raise ToolError(f"{error.code}{origin}: {error.message}{retry}")
         raise ToolError(f"krita_bridge_error: bridge returned HTTP {status_code}")
 
     async def _request(
@@ -536,11 +540,15 @@ async def krita_begin_paint_transaction(
     target_layer_id: str,
     expected_revision: Annotated[int, Field(ge=0)],
     label: str = "candidate",
+    seed: Literal["empty", "target"] = "empty",
 ) -> ToolResult:
-    """Create a plugin-owned ephemeral candidate paint layer."""
+    """Create a plugin-owned ephemeral candidate paint layer.
+
+    seed="target" starts it as a copy of the target, so smudge/blender brushes
+    can move existing paint; commit then replaces the target."""
     reply = await BRIDGE.command(
         "begin_paint_transaction",
-        {"target_layer_id": target_layer_id, "label": label},
+        {"target_layer_id": target_layer_id, "label": label, "seed": seed},
         document_id=document_id,
         expected_revision=expected_revision,
     )

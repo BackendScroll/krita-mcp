@@ -93,12 +93,109 @@ class ProtocolError(Exception):
         }
 
 
+# Which side of the bridge a failure belongs to, so a log line says where to
+# look: "client" sent something the protocol refuses (fix AutoPainter or the
+# MCP server), "krita" means a Krita API call refused or the image was busy,
+# "bridge" is the plugin's own fault. A contract test requires every raised
+# code to be listed here.
+_CLIENT_CODES = (
+    "batch_limit body_too_large brush_not_found capture_too_large document_not_found "
+    "expected_revision_required invalid_brush_settings invalid_capture invalid_color "
+    "invalid_commit_mode invalid_document invalid_format invalid_geometry invalid_json "
+    "invalid_layer invalid_length invalid_mask invalid_mask_node invalid_pressure "
+    "invalid_request invalid_save_policy invalid_strokes invalid_transaction_target "
+    "length_required mask_size_mismatch no_active_document node_id_required node_not_found "
+    "parent_not_found path_not_absolute path_not_found path_outside_roots path_required "
+    "protocol_mismatch request_id_conflict reserved_name resource_collision revision_conflict "
+    "transaction_active transaction_document_mismatch transaction_not_found "
+    "transaction_owner_mismatch transaction_required unauthorized unknown_action "
+    "unsaved_document_needs_path unsupported_layer_type unsupported_sensor writer_busy"
+)
+_KRITA_CODES = (
+    "capture_failed close_failed color_profile_unavailable command_timeout "
+    "document_create_failed document_open_failed export_failed flatten_failed image_busy "
+    "layer_create_failed layer_delete_failed no_active_view probe_failed save_failed "
+    "substrate_failed transaction_begin_failed transaction_commit_failed view_not_active"
+)
+_BRIDGE_CODES = (
+    "document_invariant_failed internal_error invalid_token_file queue_full transaction_corrupt"
+)
+FAULT_ORIGINS: dict[str, str] = {
+    **{code: "client" for code in _CLIENT_CODES.split()},
+    **{code: "krita" for code in _KRITA_CODES.split()},
+    **{code: "bridge" for code in _BRIDGE_CODES.split()},
+}
+
+
+def fault_origin(code: str) -> str:
+    return FAULT_ORIGINS.get(code, "bridge")
+
+
 def error_response(request_id: str | None, error: ProtocolError) -> dict[str, Any]:
     return {
         "ok": False,
         "request_id": request_id,
-        "error": error.as_dict(),
+        "error": {**error.as_dict(), "origin": fault_origin(error.code)},
     }
+
+
+def command_record(
+    envelope: dict[str, Any], response: dict[str, Any], elapsed_ms: float, client: str | None
+) -> dict[str, Any]:
+    """One command-log line: who asked, what, how long, and how it ended."""
+    params = envelope.get("params") if isinstance(envelope.get("params"), dict) else {}
+    record: dict[str, Any] = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "client": client or "unknown",
+        "request_id": envelope.get("request_id"),
+        "session_id": envelope.get("session_id"),
+        "action": envelope.get("action"),
+        "ms": round(float(elapsed_ms), 1),
+        "ok": bool(response.get("ok")),
+    }
+    error = response.get("error")
+    if isinstance(error, dict):
+        record.update(
+            code=error.get("code"),
+            origin=error.get("origin") or fault_origin(str(error.get("code"))),
+            message=error.get("message"),
+            retryable=error.get("retryable"),
+        )
+    if envelope.get("action") == "paint_strokes":
+        strokes = params.get("strokes")
+        record["strokes"] = len(strokes) if isinstance(strokes, list) else None
+        results = (response.get("result") or {}).get("strokes") or []
+        record["unmarked"] = [
+            {
+                "stroke_id": item.get("stroke_id"),
+                "brush": item.get("brush_name"),
+            }
+            for item in results
+            if isinstance(item, dict) and item.get("painted_pixels") == 0
+        ]
+    return record
+
+
+class CommandLog:
+    """Append-only JSON lines, rotated once at `max_bytes`. Never raises:
+    diagnostics must not be able to fail a command."""
+
+    def __init__(self, path: Path, max_bytes: int = 5_000_000) -> None:
+        self.path = Path(path)
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+
+    def write(self, record: dict[str, Any]) -> None:
+        try:
+            line = json.dumps(record, separators=(",", ":"), default=str) + "\n"
+            with self._lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                if self.path.exists() and self.path.stat().st_size + len(line) > self.max_bytes:
+                    self.path.replace(self.path.with_name(self.path.name + ".1"))
+                with self.path.open("a", encoding="utf-8") as stream:
+                    stream.write(line)
+        except Exception:
+            pass
 
 
 def _require_id(value: Any, field: str) -> str:
@@ -387,6 +484,28 @@ def count_marked_pixels(raw: bytes, total_pixels: int, channel_depth: int) -> in
         if any(raw[base : base + channel_depth]):
             marked += 1
     return marked
+
+
+def count_changed_pixels(
+    raw_before: bytes | None, raw_after: bytes | None, total_pixels: int, channel_depth: int
+) -> int:
+    """Pixels whose bytes differ between two pixelData() reads of one bbox.
+
+    On a candidate seeded with the target's paint, a stroke over existing
+    paint changes colour, not alpha, so the alpha delta reads 0 for a stroke
+    that clearly painted. -1 when the buffers cannot be compared."""
+    if total_pixels <= 0:
+        return 0
+    if not raw_before or not raw_after or len(raw_before) != len(raw_after):
+        return -1
+    stride = len(raw_before) // total_pixels
+    if stride * total_pixels != len(raw_before) or stride < channel_depth * 4:
+        return -1
+    return sum(
+        1
+        for base in range(0, len(raw_before), stride)
+        if raw_before[base : base + stride] != raw_after[base : base + stride]
+    )
 
 
 def trace_diff_rgba(

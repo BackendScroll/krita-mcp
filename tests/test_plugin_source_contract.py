@@ -519,3 +519,44 @@ class CloseDocumentSavePolicyContractTests(unittest.TestCase):
 
     def test_get_canvas_state_surfaces_the_active_document(self):
         self.assertIn("active_document_id", SOURCE_PATH.read_text(encoding="utf-8"))
+
+
+class SeededTransactionContractTests(unittest.TestCase):
+    """A candidate seeded with the target's paint, so smudge brushes (which
+    sample only the layer they paint on) have paint to move. 2026-10-28:
+    every k) Blender preset marked nothing on an empty candidate and smeared
+    visibly once the ground was on the same layer."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.source = SOURCE_PATH.read_text(encoding="utf-8")
+        cls.tree = ast.parse(cls.source)
+
+    def _body(self, name):
+        node = next(n for n in ast.walk(self.tree) if isinstance(n, ast.FunctionDef) and n.name == name)
+        return ast.get_source_segment(self.source, node)
+
+    def test_begin_duplicates_and_hides_the_target_when_seeded(self):
+        body = self._body("_begin_transaction")
+        self.assertIn('"seed"', body)
+        self.assertIn("target.duplicate()", body)
+        self.assertIn("target.setVisible(False)", body)
+        self.assertIn('transaction["seed"]', body)
+
+    def test_commit_of_a_seeded_candidate_replaces_the_target(self):
+        body = self._body("_commit_transaction")
+        self.assertIn('transaction.get("seed") == "target"', body)
+        self.assertIn(".remove()", body)
+        self.assertIn("setVisible(", body)
+
+    def test_rollback_restores_the_hidden_target(self):
+        self.assertIn("setVisible(", self._body("_rollback_internal"))
+
+    def test_seeded_strokes_count_changed_pixels_not_alpha(self):
+        self.assertIn("count_changed_pixels(", self._body("_paint_one"))
+
+    def test_capabilities_advertise_the_seeds(self):
+        self.assertIn('"transaction_seeds"', self.source)
+
+    def test_paint_results_name_the_brush_for_the_command_log(self):
+        self.assertIn('"brush_name"', self._body("_paint_one"))
