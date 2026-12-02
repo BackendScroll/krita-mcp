@@ -290,3 +290,21 @@ class ResultTimeoutTests(unittest.TestCase):
 def test_read_pixels_is_a_read_action():
     assert "read_pixels" in protocol.READ_ACTIONS
     assert "read_pixels" not in protocol.WRITE_ACTIONS
+
+
+class PatternFillHelperTests(unittest.TestCase):
+    def test_widening_writes_each_byte_twice(self):
+        self.assertEqual(protocol.widen_u8_to_u16(bytes([0, 1, 255])), bytes([0, 0, 1, 1, 255, 255]))
+        import struct
+        (value,) = struct.unpack("<H", protocol.widen_u8_to_u16(bytes([200])))
+        self.assertEqual(value, 200 * 257)
+
+    def test_patterns_match_by_display_or_file_name(self):
+        names = ["01 canvas", "02 rough-canvas", "Paper"]
+        self.assertEqual(protocol.find_pattern(names, "01_canvas.png"), "01 canvas")
+        self.assertEqual(protocol.find_pattern(names, "01 canvas"), "01 canvas")
+        self.assertEqual(protocol.find_pattern(["01_canvas.png"], "01 canvas"), "01_canvas.png")
+        self.assertIsNone(protocol.find_pattern(names, "linen"))
+
+    def test_fill_layer_pattern_is_a_write_action(self):
+        self.assertIn("fill_layer_pattern", protocol.WRITE_ACTIONS)

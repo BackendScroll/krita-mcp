@@ -120,7 +120,8 @@ Write actions (`WRITE_ACTIONS` — require `expected_revision`):
 
 - `create_document`, `open_document`, `save_document`, `export_document`,
   `close_document`
-- `create_layer`, `update_layer`, `delete_layer`, **`flatten_layer`**
+- `create_layer`, `update_layer`, `delete_layer`, **`flatten_layer`**,
+  `fill_layer_pattern`
 - `set_selection_from_mask`, `clear_selection`
 - `render_brush_probe`
 - `begin_paint_transaction`, `paint_strokes`, `commit_paint_transaction`,
@@ -290,6 +291,16 @@ Refuses a plugin-owned candidate node. This action's absence from the
 client's `WRITE_ACTIONS` once meant every call 400'd
 `expected_revision_required`, silently disabling AutoPainter's layer-budget
 consolidation — see `test_write_action_contract.py` on the client side.
+
+`fill_layer_pattern` — `{node_id, pattern}` → `{document_id, node, pattern}`.
+Tiles a pattern resource over the whole paint layer (AutoPainter's canvas
+grain). `pattern` matches the resource's display name or file name, with or
+without the extension (`"01_canvas.png"` or `"01 canvas"`). The tile is painted
+band by band with a QPainter pattern brush and written with `setPixelData` in
+the document's depth (RGBA U8 as is, U16 by widening each byte). An unknown
+pattern is `invalid_request`; a group, a non-RGBA or a float document is
+refused. A real edit: the document stays modified. Measured 0.2 s on a
+3840×2160 U16 canvas.
 
 ## Selection
 

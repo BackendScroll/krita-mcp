@@ -49,6 +49,7 @@ WRITE_ACTIONS = frozenset(
         "update_layer",
         "delete_layer",
         "flatten_layer",
+        "fill_layer_pattern",
         "set_selection_from_mask",
         "clear_selection",
         "render_brush_probe",
@@ -580,6 +581,36 @@ def trace_diff_rgba(
             out[obase + 2] = red
             out[obase + 3] = alpha
     return bytes(out)
+
+
+def widen_u8_to_u16(raw: bytes) -> bytes:
+    """8-bit channels as native little-endian 16-bit ones, v -> v * 257.
+
+    v * 257 is v in both bytes, so each byte is simply written twice; slice
+    assignment keeps this at C speed for a whole canvas row."""
+    out = bytearray(2 * len(raw))
+    out[0::2] = raw
+    out[1::2] = raw
+    return bytes(out)
+
+
+def find_pattern(names: Iterable[str], wanted: str) -> str | None:
+    """The resource key for a pattern asked for by name or file name.
+
+    Krita keys patterns by display name ("01 canvas") while their files are
+    "01_canvas.png"; either spelling, with or without the extension, matches."""
+    def norm(value: str) -> str:
+        value = value.strip().casefold()
+        for suffix in (".png", ".pat", ".jpg"):
+            if value.endswith(suffix):
+                value = value[: -len(suffix)]
+        return " ".join(value.replace("_", " ").split())
+
+    target = norm(wanted)
+    for name in names:
+        if norm(name) == target:
+            return name
+    return None
 
 
 def content_hash(raw: bytes) -> str:

@@ -24,7 +24,7 @@ import uuid
 
 from krita import Extension, InfoObject, Krita, ManagedColor, Selection
 from PyQt6.QtCore import QByteArray, QPointF, QRect, Qt, QThread, QTimer, QUuid
-from PyQt6.QtGui import QColor, QColorSpace, QImage, QPainterPath
+from PyQt6.QtGui import QBrush, QColor, QColorSpace, QImage, QPainter, QPainterPath
 
 from .protocol_v5 import (
     ACTIONS,
@@ -53,6 +53,8 @@ from .protocol_v5 import (
     validate_bbox,
     validate_strokes,
     wait_until_idle,
+    find_pattern,
+    widen_u8_to_u16,
 )
 
 
@@ -511,6 +513,7 @@ class KritaMCPExtension(Extension):
             "update_layer": self._update_layer,
             "delete_layer": self._delete_layer,
             "flatten_layer": self._flatten_layer,
+            "fill_layer_pattern": self._fill_layer_pattern,
             "set_selection_from_mask": self._set_selection_from_mask,
             "clear_selection": self._clear_selection,
             "list_brushes": self._list_brushes,
@@ -1099,6 +1102,57 @@ class KritaMCPExtension(Extension):
             raise ProtocolError("layer_delete_failed", "Krita could not delete the layer")
         self._settle(document)
         return {"document_id": document_id, "deleted_node_id": node_id}
+
+    def _fill_layer_pattern(self, params: dict, envelope: dict) -> dict:
+        """Tile a pattern resource over a whole paint layer (AutoPainter's canvas grain).
+
+        The pattern is painted with a QPainter pattern brush into one band of
+        rows at a time, then written with setPixelData in the document's own
+        depth: 8-bit BGRA as is, 16-bit by widening each byte. A real edit, so
+        the document stays modified.
+        """
+        document_id, document = self._document(envelope)
+        node = self._node(document, params.get("node_id"))
+        if node.name().startswith(TRANSACTION_PREFIX):
+            raise ProtocolError("transaction_required", "plugin-owned candidate layers cannot be filled")
+        if node.type() != "paintlayer":
+            raise ProtocolError("invalid_layer", "only a paint layer can be filled with a pattern")
+        wanted = params.get("pattern")
+        if not isinstance(wanted, str) or not wanted:
+            raise ProtocolError("invalid_request", "pattern must be a resource name")
+        patterns = self._app().resources("pattern")
+        key = find_pattern(patterns.keys(), wanted)
+        if key is None:
+            raise ProtocolError("invalid_request", "no such pattern", details={"pattern": wanted})
+        tile = patterns[key].image()
+        if tile is None or tile.isNull():
+            raise ProtocolError("invalid_request", "the pattern has no image", details={"pattern": key})
+        if document.colorModel() != "RGBA" or document.colorDepth() not in ("U8", "U16"):
+            raise ProtocolError("invalid_document", "pattern fill needs an RGBA U8 or U16 document")
+        wide = document.colorDepth() == "U16"
+        width, height = document.width(), document.height()
+        tile = tile.convertToFormat(QImage.Format.Format_ARGB32)
+        brush = QBrush(tile)
+        rows_per_chunk = max(1, min(256, (8 * 1024 * 1024) // (width * (8 if wide else 4))))
+        for top in range(0, height, rows_per_chunk):
+            rows = min(rows_per_chunk, height - top)
+            band = QImage(width, rows, QImage.Format.Format_ARGB32)
+            painter = QPainter(band)
+            painter.setBrushOrigin(0, -top)
+            painter.fillRect(0, 0, width, rows, brush)
+            painter.end()
+            bits = band.constBits()
+            bits.setsize(band.sizeInBytes())
+            raw = bytes(bits)
+            stride = band.bytesPerLine()
+            if stride != width * 4:
+                raw = b"".join(raw[row * stride : row * stride + width * 4] for row in range(rows))
+            data = widen_u8_to_u16(raw) if wide else raw
+            if not node.setPixelData(QByteArray(data), 0, top, width, rows):
+                raise ProtocolError("layer_create_failed", "could not write the pattern",
+                                    details={"top": top, "rows": rows})
+        self._settle(document)
+        return {"document_id": document_id, "node": self._node_entry(node), "pattern": key}
 
     def _flatten_layer(self, params: dict, envelope: dict) -> dict:
         """Collapse a group into a single paint layer, preserving its name.

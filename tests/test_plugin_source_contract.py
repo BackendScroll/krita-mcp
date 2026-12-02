@@ -568,3 +568,24 @@ class SeededTransactionContractTests(unittest.TestCase):
     def test_a_target_can_have_only_one_open_seeded_transaction(self):
         body = self._body("_begin_transaction")
         self.assertIn("transaction_active", body)
+
+
+class PatternFillContractTests(unittest.TestCase):
+    def setUp(self):
+        import ast
+        self.source = SOURCE_PATH.read_text(encoding="utf-8")
+        self.tree = ast.parse(self.source)
+
+    def _function(self, name):
+        import ast
+        return next(n for n in ast.walk(self.tree) if isinstance(n, ast.FunctionDef) and n.name == name)
+
+    def test_fill_layer_pattern_is_dispatched_and_settles(self):
+        import ast
+        self.assertIn('"fill_layer_pattern": self._fill_layer_pattern', self.source)
+        body = ast.unparse(self._function("_fill_layer_pattern"))
+        for needed in ('resources("pattern")', "setPixelData", "self._settle(document)", "widen_u8_to_u16",
+                       "TRANSACTION_PREFIX", "colorDepth()"):
+            self.assertIn(needed.replace('"', "'"), body.replace('"', "'"), needed)
+        self.assertNotIn("waitForDone", body)
+        self.assertNotIn("refreshProjection", body)
